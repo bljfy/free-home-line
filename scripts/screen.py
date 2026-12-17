@@ -70,13 +70,16 @@ def api(path, body=None, token=None, method="POST"):
 
 def token():
     c = load_creds()
-    return c.get("urn_key") or c.get("jwt")
+    return c.get("api_key") or c.get("urn_key") or c.get("jwt")
 
 # ---------- setup ----------
 def setup():
     c = load_creds()
+    if c.get("api_key") and not c.get("urn_key"):
+        c["urn_key"] = c["api_key"]
+        save_creds(c)
     if c.get("urn_key"):
-        log("setup_skip", reason="urn_key exists")
+        log("setup_skip", reason="api key exists")
         return
     if not c.get("jwt"):
         r = api("/auth/code-login", {"auth_code": c["auth_code"]})
@@ -231,6 +234,32 @@ def ip_api(ip):
     except Exception:
         return {}
 
+def ip2location(ip):
+    try:
+        req = urllib.request.Request(
+            f"https://api.ip2location.io/?ip={ip}",
+            headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.loads(r.read().decode())
+        raw = d.get("is_proxy")
+        is_proxy = raw is True or str(raw).strip().lower() in ("true", "yes", "1")
+        return {"ok": True, "is_proxy": is_proxy, "raw_is_proxy": raw,
+                "country_code": d.get("country_code"), "isp": d.get("isp")}
+    except Exception:
+        return {"ok": False, "note": "查不到"}
+
+def ippure_via(proxy_host, http_port, auth_token):
+    px = ["--proxy", f"http://{proxy_host}:{http_port}", "--proxy-user", f"{auth_token}:"]
+    try:
+        p = subprocess.run(["curl", "-s", "-m", "25"] + px + ["https://my.ippure.com/v1/info"],
+                           capture_output=True, text=True, timeout=40)
+        d = json.loads(p.stdout)
+        return {"ok": True, "fraud_score": d.get("fraudScore"),
+                "is_residential": d.get("isResidential"),
+                "is_broadcast": d.get("isBroadcast"), "ip": d.get("ip")}
+    except Exception:
+        return {"ok": False, "note": "查不到"}
+
 def fetch_page(url, timeout=20):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
@@ -338,11 +367,13 @@ def screen(max_candidates=90, want_passers=3):
         org = (info.get("org") or "") + " " + (info.get("isp") or "")
         if info.get("countryCode") != "US":
             rec["verdict"] = "not_us"
-        elif info.get("hosting") or any(k in org.lower() for k in DC_KEYWORDS):
+        elif info.get("hosting") or info.get("proxy") or any(k in org.lower() for k in DC_KEYWORDS):
             rec["verdict"] = "datacenter"
             seen_dc_ips.add(ip)
         else:
             rec["verdict"] = "round1_pass"
+            rec["ip2location"] = ip2location(ip)
+            rec["ippure"] = ippure_via(pcr["proxy_host"], pcr["http_proxy_port"], pcr["auth_token"])
             rec["ping0"] = ping0(ip)
             rec["scamalytics"] = scamalytics(ip)
             rec["round2_pass"] = round2_ok(rec)
@@ -356,6 +387,14 @@ def screen(max_candidates=90, want_passers=3):
 
 def round2_ok(rec):
     p0, sc = rec.get("ping0", {}), rec.get("scamalytics", {})
+    ip2, ipd = rec.get("ip2location", {}), rec.get("ippure", {})
+    if ip2.get("ok") and ip2.get("is_proxy"):
+        return False
+    if ipd.get("ok"):
+        if ipd.get("fraud_score") is not None and ipd["fraud_score"] > 10:
+            return False
+        if ipd.get("is_residential") is False:
+            return False
     if p0.get("ok"):
         if p0.get("class") == "机房IP":
             return False
@@ -366,8 +405,15 @@ def round2_ok(rec):
             return False
         if sc.get("blacklist_hits"):
             return False
-    # if both reputation sources unreachable, keep as provisional passer (flagged)
-    rec["reputation_verified"] = bool(p0.get("ok") or sc.get("ok"))
+    # A measurement outage does not reject a candidate, but it is not
+    # treated as verified either. Finalize ranks fully verified lines first.
+    rec["gates_measured"] = {
+        "ip_api": bool(rec.get("ip_api")),
+        "ip2location": bool(ip2.get("ok")),
+        "scamalytics": bool(sc.get("ok") and sc.get("fraud_score") is not None),
+        "ippure": bool(ipd.get("ok") and ipd.get("fraud_score") is not None),
+    }
+    rec["reputation_verified"] = all(rec["gates_measured"].values())
     return True
 
 def save_results(results):
@@ -390,9 +436,9 @@ def speed_test(proxy_host, http_port, auth_token):
     mbps = None
     try:
         out = subprocess.run(
-            ["curl", "-s", "-m", "60"] + px + ["-o", "/dev/null",
-             "-w", "%{speed_download}", "https://speed.cloudflare.com/__down?bytes=5000000"],
-            capture_output=True, text=True, timeout=70)
+            ["curl", "-s", "-m", "180"] + px + ["-o", "/dev/null",
+             "-w", "%{speed_download}", "https://speed.cloudflare.com/__down?bytes=25000000"],
+            capture_output=True, text=True, timeout=190)
         mbps = round(float(out.stdout) * 8 / 1e6, 2)
     except Exception:
         pass

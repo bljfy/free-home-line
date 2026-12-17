@@ -12,6 +12,7 @@
 2026-12-08 多国扩展后更新（JP/TR 绑定成功才放对应节点）。"""
 import json
 import os
+import sys
 
 import yaml
 
@@ -76,6 +77,7 @@ def main():
         }],
         "rules": ["GEOIP,CN,DIRECT", "MATCH,自动最优"],
     }
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
     back = yaml.safe_load(open(OUT, encoding="utf-8"))

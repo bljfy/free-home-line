@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: notes-sync
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./relay-entry/Dockerfile
+    dockerContext: ./relay-entry
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: CONFIG_JSON
+        sync: false
+      - key: SELFPROBE_MS
+        value: "60000"

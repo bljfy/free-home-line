@@ -21,13 +21,16 @@ else
     aarch64|arm64) ARCH=arm64 ;;
     *) echo "unsupported arch $(uname -m); install sing-box manually: https://sing-box.sagernet.org/installation/"; exit 1 ;;
   esac
-  VER=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+  VER=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1 || true)
+  if [ -z "$VER" ]; then
+    VER=$(curl -fsSI https://github.com/SagerNet/sing-box/releases/latest 2>/dev/null | awk 'tolower($1) == "location:" {print $2}' | tr -d '\r' | sed 's#.*/tag/##' | tail -1 || true)
+  fi
   [ -n "$VER" ] || { echo "could not resolve latest sing-box version"; exit 1; }
   NUM=${VER#v}
   URL="https://github.com/SagerNet/sing-box/releases/download/${VER}/sing-box-${NUM}-linux-${ARCH}.tar.gz"
   echo "downloading $URL"
   TMP=$(mktemp -d)
-  curl -sL "$URL" -o "$TMP/sb.tar.gz"
+  curl -fL --retry 3 "$URL" -o "$TMP/sb.tar.gz"
   tar -xzf "$TMP/sb.tar.gz" -C "$TMP"
   mkdir -p bin
   cp "$TMP"/sing-box-*/sing-box bin/sing-box

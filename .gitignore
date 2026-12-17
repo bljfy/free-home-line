@@ -11,5 +11,11 @@ scripts/health-state*.json
 scripts/*.log
 __pycache__/
 
+# local binaries and generated private deployment files
+bin/
+.env
+deploy/private/
+*.local.json
+
 # node
 node_modules/

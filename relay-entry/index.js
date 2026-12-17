@@ -62,13 +62,25 @@ const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
 const CONFIG_URL = process.env.CONFIG_URL || '';
+const CONFIG_JSON = process.env.CONFIG_JSON || '';
 // Mirror token gate (2026-12-12): sent as x-config-token when fetching
 // the line config. Unset = no header (transition-compatible with the
 // mirror's tolerant mode). The header is only sent to the CONFIG_URL
 // host, never across a redirect to a different host.
 const CONFIG_TOKEN = process.env.CONFIG_TOKEN || '';
 let CONFIG_HOST = '';
-try { CONFIG_HOST = new URL(CONFIG_URL).host; } catch {}
+let CONFIG_URL_OK = false;
+try {
+  const u = new URL(CONFIG_URL);
+  CONFIG_HOST = u.host;
+  const loopback = ['localhost', '127.0.0.1', '::1'].includes(u.hostname);
+  CONFIG_URL_OK = u.protocol === 'https:' || (u.protocol === 'http:' && loopback);
+  if (CONFIG_URL && !CONFIG_URL_OK) {
+    console.error('CONFIG_URL must use HTTPS (HTTP is allowed only for loopback tests)');
+  }
+} catch {
+  if (CONFIG_URL) console.error('CONFIG_URL is not a valid URL');
+}
 const envNum = (v, d) => { const n = Number(v); return v !== undefined && Number.isFinite(n) && n >= 0 ? n : d; };
 // Idle self-probe (2026-12-12): synthetic dials keep the self-heal
 // watchdog fed when subscription routing starves this relay of real
@@ -214,14 +226,59 @@ function fetchFailed(reason) {
   // the regular 5-minute cycle (2026-12-11: a bare JSON.parse on a
   // non-200/redirect body left a fresh instance with zero lines).
   fetchFailures += 1;
-  console.error('config fetch failed:', reason,
+  console.error('config load failed:', reason,
     `(consecutive failures: ${fetchFailures})`);
-  scheduleFetch(fetchFailures < 3 ? 30 * 1000 : 5 * 60 * 1000);
+  if (CONFIG_URL) scheduleFetch(fetchFailures < 3 ? 30 * 1000 : 5 * 60 * 1000);
+}
+
+function isAllowedConfigUrl(value) {
+  try {
+    const u = new URL(value);
+    const loopback = ['localhost', '127.0.0.1', '::1'].includes(u.hostname);
+    return u.protocol === 'https:' || (u.protocol === 'http:' && loopback);
+  } catch {
+    return false;
+  }
+}
+
+function applyConfigText(body, source) {
+  try {
+    const cfg = JSON.parse(body);
+    const next = {};
+    for (const [id, l] of Object.entries(cfg.lines || {})) {
+      const ub = uuidBytes(l.uuid);
+      const urPort = Number(l.ur_port);
+      const validHost = typeof l.ur_host === 'string' && /^[A-Za-z0-9.-]+$/.test(l.ur_host);
+      const validPath = typeof l.path === 'string' && l.path.startsWith('/') && !l.path.includes(' ');
+      if (ub && validPath && validHost && Number.isInteger(urPort) && urPort >= 1 && urPort <= 65535) {
+        next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: urPort, id };
+      }
+    }
+    if (!Object.keys(next).length) {
+      fetchFailed(`${source}: no usable lines`);
+      return false;
+    }
+    LINES = next;
+    fetchFailures = 0;
+    console.log(`config loaded from ${source}:`, Object.keys(next).join(','));
+    warmSyncPools();
+    return true;
+  } catch (e) {
+    fetchFailed(`${source}: parse error: ${e.message}`);
+    return false;
+  }
+}
+
+function loadInlineConfig() {
+  const raw = CONFIG_JSON.trim();
+  const body = raw.startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8');
+  return applyConfigText(body, 'CONFIG_JSON');
 }
 
 function fetchConfig(url, redirectsLeft) {
-  if (!CONFIG_URL) return;
+  if (!CONFIG_URL || !CONFIG_URL_OK) return;
   const target = url || CONFIG_URL;
+  if (!isAllowedConfigUrl(target)) return fetchFailed('redirect target is not HTTPS');
   const hops = redirectsLeft === undefined ? 3 : redirectsLeft;
   const mod = target.startsWith('http://') ? http : https;
   let settled = false;
@@ -255,34 +312,17 @@ function fetchConfig(url, redirectsLeft) {
       if (status !== 200) {
         return fail(`status ${status} body: ${body.slice(0, 80)}`);
       }
-      try {
-        const cfg = JSON.parse(body);
-        const next = {};
-        for (const [id, l] of Object.entries(cfg.lines || {})) {
-          const ub = uuidBytes(l.uuid);
-          if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
-          }
-        }
-        if (Object.keys(next).length) {
-          settled = true;
-          LINES = next;
-          fetchFailures = 0;
-          console.log('config loaded:', Object.keys(next).join(','));
-          warmSyncPools();
-          scheduleFetch(5 * 60 * 1000);
-        } else {
-          fail(`status ${status} but no usable lines, body: ${body.slice(0, 80)}`);
-        }
-      } catch (e) {
-        fail(`parse error (status ${status}) body: ${body.slice(0, 80)}`);
+      settled = true;
+      if (applyConfigText(body, 'CONFIG_URL')) {
+        scheduleFetch(5 * 60 * 1000);
       }
     });
   });
   req.setTimeout(15000, () => { req.destroy(); fail('request timeout'); });
   req.on('error', (e) => fail(`network error: ${e.message}`));
 }
-fetchConfig();
+if (CONFIG_JSON) loadInlineConfig();
+else fetchConfig();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -334,6 +374,7 @@ function warmRefill(line) {
     const sock = tls.connect({ host: line.ur_host, port: line.ur_port, servername: line.ur_host, autoSelectFamily: true }, () => {
       entry.sock = sock;
       entry.bornAt = Date.now();
+      sock.setTimeout(0); // age is enforced by warmAcquire/warmSyncPools
     });
     entry.sock = sock;
     sock.on('error', () => { warmEvict(key, entry); sock.destroy(); });

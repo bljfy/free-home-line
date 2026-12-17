@@ -1,8 +1,9 @@
 services:
   relay-entry:
-    image: ghcr.io/jonnyhlkw/relay-entry:latest
+    build: ./relay-entry
+    image: free-home-line-relay:local
     ports:
       - "3000:3000"
     environment:
       - CONFIG_URL=${CONFIG_URL}
-      - CONFIG_TOKEN=${CONFIG_TOKEN}
+      - CONFIG_TOKEN=${CONFIG_TOKEN:-}
