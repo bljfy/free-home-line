@@ -321,8 +321,10 @@ function fetchConfig(url, redirectsLeft) {
   req.setTimeout(15000, () => { req.destroy(); fail('request timeout'); });
   req.on('error', (e) => fail(`network error: ${e.message}`));
 }
-if (CONFIG_JSON) loadInlineConfig();
-else fetchConfig();
+// Initial config load happens after the warm-pool section below:
+// applyConfigText -> warmSyncPools -> warmKey/warmPools are consts
+// declared there, so loading inline config here would hit their TDZ
+// ("Cannot access 'warmKey' before initialization") on first load.
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -424,6 +426,11 @@ function warmSyncPools() {
 }
 const warmSweeper = setInterval(warmSyncPools, 20000);
 if (warmSweeper.unref) warmSweeper.unref();
+
+// Warm-pool consts are initialized now; safe to load config (the
+// applyConfigText -> warmSyncPools path needs them).
+if (CONFIG_JSON) loadInlineConfig();
+else fetchConfig();
 
 // --- dialing ------------------------------------------------------------
 // One dial attempt: TLS (warm socket if offered) + CONNECT. cb fires
