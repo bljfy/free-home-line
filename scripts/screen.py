@@ -284,7 +284,11 @@ def egress_ip(proxy_host, http_port, auth_token, timeout=90):
         err = out.stderr or ""
         if "Other TCP" in err or "turned off for this assistant" in err:
             return BLOCKED
-        if out.returncode == 28:  # curl timeout: likely approval held the connection
+        if out.returncode == 28 and os.environ.get("FHL_GATE_WAIT") == "1":
+            # curl timeout: in the sandbox an approval prompt may be holding
+            # the connection, so wait rather than fail the candidate. On a
+            # plain VM (no approval gate) a timeout is a real timeout and
+            # counts as a failed attempt.
             return BLOCKED
         return json.loads(out.stdout)["ip"]
     except Exception:
