@@ -256,6 +256,14 @@ def write_private(path, content):
 
 
 def generate(cfg, out_dir):
+    # Lines without a bound winner (placeholder ur_host) stay out of every
+    # output until patrol binds a real exit for them.
+    cfg = dict(cfg)
+    cfg["lines"] = [l for l in cfg["lines"]
+                    if l.get("ur_host") and "example.com" not in l["ur_host"]
+                    and "replace-with" not in l["ur_host"]]
+    if not cfg["lines"]:
+        raise SystemExit("no bound lines in deployment config")
     os.makedirs(out_dir, exist_ok=True)
     os.chmod(out_dir, 0o700)
     write_private(os.path.join(out_dir, "relay-config.json"),
