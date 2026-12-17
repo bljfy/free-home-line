@@ -27,36 +27,41 @@ bash tests/e2e-relay.sh
 
 端到端测试会在本机起一个模拟 TLS CONNECT 上游，用 sing-box 以 VLESS+WS 连中转入口，并验证错误 UUID 被拒绝。
 
-## 2. 筛住宅出口
+## 2. 筛住宅出口（四国四线）
 
-用你自己的邮箱注册 URnetwork。一条常驻出口一个账号；多账号有连带封号风险，先想清楚再开。
+本部署定为菲律宾、日本、美国、新加坡各 1 条线。每条常驻出口对应一个 URnetwork 账号，四条线就是四个账号；多账号有连带封号风险，账号越多风险越高，先想清楚再开。不要把 API key、auth code、钱包种子发到聊天。
 
-不要把 API key、auth code、钱包种子发到聊天。把凭据填进本机文件：
-
-```bash
-cp scripts/creds-template.json scripts/creds.json
-chmod 600 scripts/creds.json
-```
-
-然后按顺序跑：
+先生成四线骨架（已生成时重跑不会覆盖已有 UUID 和线路字段）：
 
 ```bash
-python3 scripts/screen.py setup
-python3 scripts/screen.py enum
-python3 scripts/screen.py screen
-python3 scripts/ippure_test.py
-python3 scripts/screen.py finalize
+python3 tools/plan_lines.py
 ```
 
-`finalize` 会做两轮稳定性复测和 25MB 测速，并把 winner 写回 creds 文件。没有合格出口时如实停下，不降标准拿机房 IP 凑数。
+然后为每条线从模板建凭据文件，分别填该线自己的 URnetwork 账号：
+
+```bash
+cp scripts/creds-template.json scripts/creds-ph.json
+cp scripts/creds-template.json scripts/creds-jp.json
+cp scripts/creds-template.json scripts/creds-us.json
+cp scripts/creds-template.json scripts/creds-sg.json
+chmod 600 scripts/creds-*.json
+```
+
+每条线按国家逐个筛选（以菲律宾为例，其余把 PH/ph 换成 JP/jp、US/us、SG/sg）：
+
+```bash
+FHL_COUNTRY=PH FHL_CREDS=scripts/creds-ph.json FHL_SUFFIX=-ph1 python3 scripts/screen.py setup
+FHL_COUNTRY=PH FHL_CREDS=scripts/creds-ph.json FHL_SUFFIX=-ph1 python3 scripts/screen.py enum
+FHL_COUNTRY=PH FHL_CREDS=scripts/creds-ph.json FHL_SUFFIX=-ph1 python3 scripts/screen.py screen
+FHL_COUNTRY=PH FHL_CREDS=scripts/creds-ph.json FHL_SUFFIX=-ph1 python3 scripts/ippure_test.py
+FHL_COUNTRY=PH FHL_CREDS=scripts/creds-ph.json FHL_SUFFIX=-ph1 python3 scripts/screen.py finalize
+```
+
+美国线按城市枚举，其余三国按国家级枚举。`finalize` 会做两轮稳定性复测、出口国家复核和 25MB 测速，并把 winner 写回对应 creds 文件。某国没有合格出口时如实停下，不降标准拿机房 IP 凑数；四条线可以分开上线，不必等齐。
 
 ## 3. 生成私有线路配置
 
-```bash
-python3 tools/generate_subscription.py --init
-```
-
-编辑 `deploy/private/deployment.json`：
+四线骨架已经由 `tools/plan_lines.py` 生成到 `deploy/private/deployment.json`。编辑它：
 
 - `relay_host`：部署后 Render 给你的 `*.onrender.com` 主机名，或你的自有域名；
 - `ur_host`：winner 的完整 UR 边缘主机名，通常是 `<auth_token小写>.<proxy_host>`；
