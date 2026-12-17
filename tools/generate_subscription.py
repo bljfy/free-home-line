@@ -200,17 +200,32 @@ def v2ray_config(cfg):
     relay_host = cfg["relay_host"]
     relay_port = int(cfg.get("relay_port", 443))
     relay_tls = bool(cfg.get("relay_tls", True))
-    line = next((l for l in cfg["lines"] if l["tier"] in ACCOUNT_TIERS),
-                cfg["lines"][0])
-    stream = {
-        "network": "ws",
-        "wsSettings": {"path": line["path"], "headers": {"Host": relay_host}},
-    }
-    if relay_tls:
-        stream["security"] = "tls"
-        stream["tlsSettings"] = {"serverName": relay_host}
-    else:
-        stream["security"] = "none"
+
+    def line_outbound(line, tag):
+        stream = {
+            "network": "ws",
+            "wsSettings": {"path": line["path"],
+                           "headers": {"Host": relay_host}},
+        }
+        if relay_tls:
+            stream["security"] = "tls"
+            stream["tlsSettings"] = {"serverName": relay_host}
+        else:
+            stream["security"] = "none"
+        return {"tag": tag, "protocol": "vless",
+                "settings": {"vnext": [{
+                    "address": relay_host, "port": relay_port,
+                    "users": [{"id": line["uuid"], "encryption": "none"}],
+                }]},
+                "streamSettings": stream}
+
+    # Account-safe lines first; the first outbound is the default route.
+    ordered = sorted(cfg["lines"],
+                     key=lambda l: l["tier"] not in ACCOUNT_TIERS)
+    outbounds = [line_outbound(l, "proxy" if i == 0 else l["id"])
+                 for i, l in enumerate(ordered)]
+    outbounds += [{"tag": "direct", "protocol": "freedom"},
+                  {"tag": "block", "protocol": "blackhole"}]
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
@@ -219,16 +234,7 @@ def v2ray_config(cfg):
             {"tag": "http", "port": 1081, "listen": "127.0.0.1",
              "protocol": "http"},
         ],
-        "outbounds": [
-            {"tag": "proxy", "protocol": "vless",
-             "settings": {"vnext": [{
-                 "address": relay_host, "port": relay_port,
-                 "users": [{"id": line["uuid"], "encryption": "none"}],
-             }]},
-             "streamSettings": stream},
-            {"tag": "direct", "protocol": "freedom"},
-            {"tag": "block", "protocol": "blackhole"},
-        ],
+        "outbounds": outbounds,
         "routing": {
             "domainStrategy": "IPIfNonMatch",
             "rules": [
