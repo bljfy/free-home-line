@@ -7,27 +7,60 @@
 #   3. Optional: set SINGBOX_BIN if sing-box is not on PATH.
 # Never commit filled creds files. Missing creds -> clean exit message.
 #!/usr/bin/env python3
-"""URnetwork US residential exit screening.
+"""URnetwork residential exit screening (US/JP/SG/PH).
+
+Target country and credentials file are selected with environment variables:
+  FHL_COUNTRY   US (default), JP, SG or PH
+  FHL_CREDS     creds file path (default: creds.json next to this script)
+  FHL_SUFFIX    config filename suffix used by finalize (e.g. -ph1)
 
 Phases:
-  setup     auth_code -> JWT -> long-lived urn_ API key (creds.json, chmod 600)
-  enum      enumerate US providers -> candidates.json
+  setup     auth_code -> JWT -> long-lived urn_ API key (creds file, chmod 600)
+  enum      enumerate providers for the target country -> candidates file
   screen    per-candidate: create pinned proxy, 3x egress test, ip-api prefilter,
             Ping0 + Scamalytics reputation (curl attempt), remove proxy
   finalize  recreate winner, stability (3x now + 3x after 10min), speed test,
             verify client config forms, write configs + report data
 
-Credentials live only in creds.json (600). Logs never contain tokens or full proxy URLs.
+Credentials live only in the creds file (600). Logs never contain tokens or full proxy URLs.
 """
 import json, os, re, subprocess, sys, time, urllib.request, urllib.error
 from datetime import datetime, timezone
 
 BASE = "https://api.bringyour.com"
 HERE = os.path.dirname(os.path.abspath(__file__))
-CREDS = os.path.join(HERE, "creds.json")
-CANDS = os.path.join(HERE, "candidates.json")
-RESULTS = os.path.join(HERE, "screen-results.json")
-LOG = os.path.join(HERE, "screen-log.jsonl")
+
+COUNTRY_NAMES = {"US": "United States", "JP": "Japan", "SG": "Singapore", "PH": "Philippines"}
+COUNTRY = os.environ.get("FHL_COUNTRY", "US").upper()
+if COUNTRY not in COUNTRY_NAMES:
+    sys.exit(f"FHL_COUNTRY must be one of {sorted(COUNTRY_NAMES)}, got {COUNTRY!r}")
+
+CREDS = os.environ.get("FHL_CREDS") or os.path.join(HERE, "creds.json")
+if not os.path.isabs(CREDS):
+    CREDS = os.path.join(HERE, CREDS)
+
+def _tag(country, creds_path):
+    stem = os.path.splitext(os.path.basename(creds_path))[0]
+    return f"{country.lower()}-{stem}"
+
+def cands_path(country=None, creds_path=None):
+    country = (country or COUNTRY).upper()
+    creds_path = creds_path or CREDS
+    if country == "US" and os.path.basename(creds_path) == "creds.json" and not os.environ.get("FHL_COUNTRY") and not os.environ.get("FHL_CREDS"):
+        return os.path.join(HERE, "candidates.json")
+    return os.path.join(HERE, f"candidates-{_tag(country, creds_path)}.json")
+
+def results_path(country=None, creds_path=None):
+    country = (country or COUNTRY).upper()
+    creds_path = creds_path or CREDS
+    if country == "US" and os.path.basename(creds_path) == "creds.json" and not os.environ.get("FHL_COUNTRY") and not os.environ.get("FHL_CREDS"):
+        return os.path.join(HERE, "screen-results.json")
+    return os.path.join(HERE, f"screen-results-{_tag(country, creds_path)}.json")
+
+CANDS = cands_path()
+RESULTS = results_path()
+LOG = os.path.join(HERE, "screen-log.jsonl" if RESULTS.endswith("screen-results.json")
+                   else f"screen-log-{_tag(COUNTRY, CREDS)}.jsonl")
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
 def now_iso():
@@ -72,6 +105,9 @@ def token():
     c = load_creds()
     return c.get("api_key") or c.get("urn_key") or c.get("jwt")
 
+def country_ok(info, country=None):
+    return (info or {}).get("countryCode") == (country or COUNTRY).upper()
+
 # ---------- setup ----------
 def setup():
     c = load_creds()
@@ -106,15 +142,37 @@ TARGET_CITIES = ["Atlanta", "Dallas", "Houston", "Seattle", "Chicago", "Phoenix"
                  "Kansas City", "Oklahoma City", "Salt Lake City", "Tampa", "Orlando",
                  "Minneapolis", "Cleveland", "Pittsburgh", "Sacramento", "Tucson"]
 
-def enum():
-    tk = token()
-    r = api("/network/find-provider-locations", {"query": "United States"}, token=tk)
+def _find_country_location(tk):
+    name = COUNTRY_NAMES[COUNTRY]
+    r = api("/network/find-provider-locations", {"query": name}, token=tk)
     locs = [l for l in r.get("locations", []) if l.get("location_type") == "country"]
     if not locs:
-        log("enum_fail", stage="locations", resp_keys=list(r.keys()))
+        log("enum_fail", stage="locations", country=COUNTRY, resp_keys=list(r.keys()))
         sys.exit(1)
-    us_id = locs[0]["location_id"]
-    log("us_location", location_id=us_id, name=locs[0].get("name"))
+    exact = [l for l in locs if l.get("name") == name]
+    loc = exact[0] if exact else max(locs, key=lambda l: l.get("provider_count") or 0)
+    log("country_location", country=COUNTRY, location_id=loc["location_id"], name=loc.get("name"))
+    return loc
+
+def _providers_at(tk, location_id, seen, rounds=2):
+    out, local_seen = [], set()
+    for _ in range(rounds):
+        body = {"specs": [{"location_id": location_id}], "count": 20, "rank_mode": "quality"}
+        if local_seen:
+            body["exclude_client_ids"] = sorted(local_seen)
+        r = api("/network/find-providers2", body, token=tk)
+        provs = r.get("providers", [])
+        new = [p for p in provs if p["client_id"] not in seen]
+        for p in provs:
+            local_seen.add(p["client_id"])
+        for p in new:
+            seen.add(p["client_id"])
+            out.append(p)
+        if not new:
+            break
+    return out
+
+def _enum_us_cities(tk):
     seen, out = set(), []
     for city in TARGET_CITIES:
         r = api("/network/find-provider-locations", {"query": city}, token=tk)
@@ -125,27 +183,43 @@ def enum():
             log("city_skip", city=city)
             continue
         loc = max(cands, key=lambda l: l.get("provider_count") or 0)
-        city_seen = set()
-        for round_ in range(2):
-            body = {"specs": [{"location_id": loc["location_id"]}], "count": 20, "rank_mode": "quality"}
-            if city_seen:
-                body["exclude_client_ids"] = sorted(city_seen)
-            r = api("/network/find-providers2", body, token=tk)
-            provs = r.get("providers", [])
-            new = [p for p in provs if p["client_id"] not in seen]
-            for p in provs:
-                city_seen.add(p["client_id"])
-            for p in new:
-                seen.add(p["client_id"])
-                p["source_city"] = city
-                out.append(p)
-            if not new:
-                break
+        for p in _providers_at(tk, loc["location_id"], seen, rounds=2):
+            p["source_city"] = city
+            out.append(p)
         log("city_done", city=city, pool=loc.get("provider_count"), total=len(out))
+    return out
+
+def _enum_country_level(tk, loc):
+    seen, out = set(), []
+    for round_ in range(6):
+        body = {"specs": [{"location_id": loc["location_id"]}], "count": 20, "rank_mode": "quality"}
+        if seen:
+            body["exclude_client_ids"] = sorted(seen)
+        r = api("/network/find-providers2", body, token=tk)
+        new = [p for p in r.get("providers", []) if p["client_id"] not in seen]
+        for p in new:
+            seen.add(p["client_id"])
+            out.append(p)
+        log("country_round", country=COUNTRY, round=round_, new=len(new), total=len(out))
+        if not new:
+            break
+    return out
+
+def enum():
+    tk = token()
+    loc = _find_country_location(tk)
+    if COUNTRY == "US":
+        out = _enum_us_cities(tk)
+    else:
+        out = _enum_country_level(tk, loc)
     out.sort(key=lambda p: (p.get("tier", 99), -p.get("estimated_bytes_per_second", 0)))
+    payload = {"country": COUNTRY, "country_location_id": loc["location_id"],
+               "providers": out, "enumerated_at": now_iso()}
+    if COUNTRY == "US":
+        payload["us_location_id"] = loc["location_id"]
     with open(CANDS, "w") as f:
-        json.dump({"us_location_id": us_id, "providers": out, "enumerated_at": now_iso()}, f, indent=2)
-    log("enum_done", total=len(out))
+        json.dump(payload, f, indent=2)
+    log("enum_done", country=COUNTRY, total=len(out))
 
 # ---------- proxy helpers ----------
 _last_create = 0.0
@@ -322,14 +396,15 @@ def screen(max_candidates=90, want_passers=3):
     done_ids = {r["provider_client_id"] for r in results}
     seen_dc_ips = {r["exit_ip"] for r in results
                    if r.get("verdict") == "datacenter" and r.get("exit_ip")}
-    passers = [r for r in results if r.get("round2_pass")]
+    passers = [r for r in results if r.get("round2_pass")
+               and (r.get("country") or (r.get("ip_api") or {}).get("countryCode")) == COUNTRY]
     for p in providers:
         if len(passers) >= want_passers:
             break
         pid = p["client_id"]
         if pid in done_ids:
             continue
-        rec = {"provider_client_id": pid, "tier": p.get("tier"),
+        rec = {"provider_client_id": pid, "tier": p.get("tier"), "country": COUNTRY,
                "est_bps": p.get("estimated_bytes_per_second"),
                "location": p.get("location"), "tested_at": now_iso()}
         r = create_proxy(pid)
@@ -365,8 +440,8 @@ def screen(max_candidates=90, want_passers=3):
         info = ip_api(ip)
         rec["ip_api"] = info
         org = (info.get("org") or "") + " " + (info.get("isp") or "")
-        if info.get("countryCode") != "US":
-            rec["verdict"] = "not_us"
+        if not country_ok(info):
+            rec["verdict"] = f"not_{COUNTRY.lower()}"
         elif info.get("hosting") or info.get("proxy") or any(k in org.lower() for k in DC_KEYWORDS):
             rec["verdict"] = "datacenter"
             seen_dc_ips.add(ip)
@@ -468,7 +543,8 @@ def downgrade_blocked(inc_fraud, cand_fraud, incumbent_gone=False):
 def finalize():
     with open(RESULTS) as f:
         results = json.load(f)
-    cands = [r for r in results if r.get("round2_pass")]
+    cands = [r for r in results if r.get("round2_pass")
+             and (r.get("country") or (r.get("ip_api") or {}).get("countryCode")) == COUNTRY]
     def rank(r):
         p0, sc = r.get("ping0", {}), r.get("scamalytics", {})
         ipd = r.get("ippure", {})
@@ -508,6 +584,11 @@ def finalize():
             log("finalize_unstable2", pid=pid, tests=tests2)
             remove_proxy(proxy_client)
             continue
+        info = ip_api(ip)
+        if not country_ok(info):
+            log("finalize_wrong_country", pid=pid, ip=ip, country=info.get("countryCode"), want=COUNTRY)
+            remove_proxy(proxy_client)
+            continue
         spd = speed_test(host, http_port, tok)
         # verify HTTPS client config form: host:https_port + basic auth (auth_token as username)
         port = pcr["https_proxy_port"]
@@ -520,8 +601,8 @@ def finalize():
             auth_form_ip = json.loads(out.stdout)["ip"]
         except Exception:
             pass
-        winner = {"provider_client_id": pid, "proxy_client_id": proxy_client,
-                  "exit_ip": ip, "hostname": rdns(ip), "ip_api": ip_api(ip),
+        winner = {"provider_client_id": pid, "proxy_client_id": proxy_client, "country": COUNTRY,
+                  "exit_ip": ip, "hostname": rdns(ip), "ip_api": info,
                   "ping0": cand.get("ping0") if cand.get("ping0", {}).get("ok") else ping0(ip),
                   "scamalytics": cand.get("scamalytics") if cand.get("scamalytics", {}).get("ok") else scamalytics(ip),
                   "ippure": cand.get("ippure"),
@@ -532,7 +613,7 @@ def finalize():
                   "https_proxy_url": purl, "auth_token": tok,
                   "finalized_at": now_iso()}
         c = load_creds(); c["winner"] = winner; save_creds(c)
-        write_configs(winner)
+        write_configs(winner, suffix=os.environ.get("FHL_SUFFIX", ""))
         log("finalize_ok", pid=pid, ip=ip, speed=spd, auth_form_ip=auth_form_ip)
         return
     log("finalize_fail", note="no candidate survived stability")
@@ -552,6 +633,43 @@ def write_configs(w, suffix=""):
                "Tampa": "坦帕", "Austin": "奥斯汀", "Columbus": "哥伦布", "Cleveland": "克利夫兰",
                "Jacksonville": "杰克逊维尔", "Kansas City": "堪萨斯城", "Salt Lake City": "盐湖城",
                "Singapore": "新加坡",
+               # 菲律宾
+               "Manila": "马尼拉", "Quezon City": "奎松市", "Makati": "马卡蒂", "Pasig": "帕西格",
+               "Taguig": "塔吉格", "Mandaluyong": "曼达卢永", "Caloocan": "卡洛奥坎",
+               "Las Pinas": "拉斯皮纳斯", "Las Piñas": "拉斯皮纳斯", "Paranaque": "帕拉尼亚克",
+               "Parañaque": "帕拉尼亚克", "Muntinlupa": "蒙廷卢帕", "Pasay": "帕赛",
+               "Valenzuela": "瓦伦苏埃拉", "Navotas": "纳沃塔斯", "Malabon": "马拉翁",
+               "Marikina": "马里基纳", "San Juan": "圣胡安", "Pateros": "帕特罗斯",
+               "Cebu City": "宿务", "Davao City": "达沃", "Iloilo City": "伊洛伊洛",
+               "Bacolod": "巴科洛德", "Cagayan de Oro": "卡加延德奥罗", "Zamboanga": "三宝颜",
+               "Baguio": "碧瑶", "Angeles": "安赫莱斯", "Antipolo": "安蒂波洛",
+               "Dasmarinas": "达斯马里尼亚斯", "Dasmariñas": "达斯马里尼亚斯", "Imus": "伊穆斯",
+               "General Santos": "桑托斯将军城", "Lapu-Lapu": "拉普拉普", "Mandaue": "曼达维",
+               "Tacloban": "塔克洛班", "Dumaguete": "杜马格特", "Naga": "那牙",
+               "Legazpi": "黎牙实比", "Puerto Princesa": "公主港", "Iligan": "伊利甘",
+               "Butuan": "武端", "Cotabato": "哥打巴托", "Tarlac": "丹辘", "Batangas": "八打雁",
+               "Lipa": "利帕", "Lucena": "卢塞纳", "Olongapo": "奥隆阿波",
+               "San Fernando": "圣费尔南多", "Dagupan": "达古潘", "Tuguegarao": "土格加劳",
+               "Laoag": "佬沃", "Vigan": "维甘", "Roxas": "罗哈斯", "Kalibo": "卡利博",
+               "Tagbilaran": "塔比拉兰", "Ormoc": "奥尔莫克", "Surigao": "苏里高",
+               "Dipolog": "迪波洛格", "Pagadian": "帕加迪安", "Ozamiz": "奥三密",
+               "Marawi": "马拉维", "Koronadal": "科罗纳达尔", "Kidapawan": "基达帕万",
+               "Malaybalay": "马莱巴莱", "Valencia": "瓦伦西亚", "Baybay": "巴伊巴伊",
+               "Maasin": "马阿辛", "Catbalogan": "卡特巴洛甘", "Calbayog": "卡尔巴约格",
+               "Borongan": "博龙岸", "Tandag": "坦达格", "Bislig": "比斯利格",
+               "Cabadbaran": "卡巴德巴兰", "Bayugan": "巴尤甘", "Gingoog": "金戈奥格",
+               "Tangub": "坦古布", "Oroquieta": "奥罗基耶塔", "Dapitan": "达皮坦",
+               "Isabela": "伊莎贝拉", "Lamitan": "拉米坦", "Jolo": "霍洛", "Bongao": "邦奥",
+               "Bacoor": "巴科奥尔", "Binan": "比尼安", "Biñan": "比尼安", "Cabuyao": "卡布亚奥",
+               "Calamba": "卡兰巴", "San Pedro": "圣佩德罗", "Santa Rosa": "圣罗莎",
+               "San Pablo": "圣巴勃罗", "Tanauan": "塔瑙安", "Santo Tomas": "圣托马斯",
+               "Meycauayan": "梅考阿延", "Malolos": "马洛洛斯", "San Jose del Monte": "圣何塞德尔蒙特",
+               "Baliuag": "巴里瓦格", "Gapan": "加潘", "Cabanatuan": "卡巴纳图安",
+               "San Jose": "圣何塞", "Science City of Munoz": "穆尼奥斯", "Palayan": "帕拉延",
+               "Tarlac City": "丹辘", "Mabalacat": "马巴拉卡特", "San Fernando City": "圣费尔南多",
+               "Urdaneta": "乌尔达内塔", "Alaminos": "阿拉米诺斯", "San Carlos": "圣卡洛斯",
+               "Candon": "坎东", "Batac": "巴塔克", "Santiago": "圣地亚哥", "Cauayan": "考阿延",
+               "Ilagan": "伊拉甘", "Tabuk": "塔布克", "Bontoc": "邦托克",
                # 日本
                "Tokyo": "东京", "Osaka": "大阪", "Yokohama": "横滨", "Nagoya": "名古屋",
                "Sapporo": "札幌", "Fukuoka": "福冈", "Kyoto": "京都", "Kobe": "神户",
@@ -594,8 +712,9 @@ def write_configs(w, suffix=""):
                "Cankiri": "昌克勒", "Karabuk": "卡拉比克", "Bartin": "巴尔滕", "Sinop": "锡诺普",
                "Bilecik": "比莱吉克"}
     COUNTRY_CN = {"SG": ("新加坡家宽", "新加坡"), "JP": ("日本家宽", "日本"),
+                  "PH": ("菲律宾家宽", "菲律宾"),
                   "TR": ("土耳其家宽", "土耳其"), "US": ("美国家宽", "美国")}
-    cc = (info.get("countryCode") or "US").upper()
+    cc = (info.get("countryCode") or w.get("country") or COUNTRY).upper()
     if cc in COUNTRY_CN:
         prefix, country_cn = COUNTRY_CN[cc]
     else:
@@ -606,7 +725,12 @@ def write_configs(w, suffix=""):
         city_cn = "新加坡"
     isp_short = isp.split()[0] if isp else 'Residential'
     low = isp.lower()
-    for kw, short in [("singtel", "Singtel"), ("singapore telecommunications", "Singtel"),
+    for kw, short in [("pldt", "PLDT"), ("philippine long distance", "PLDT"),
+                      ("converge", "Converge"), ("globe", "Globe"), ("smart communications", "Smart"),
+                      ("dito", "DITO"), ("sky cable", "SkyCable"), ("skycable", "SkyCable"),
+                      ("radius telecom", "Radius"), ("eastern communications", "Eastern"),
+                      ("infinivan", "Infinivan"), ("red fiber", "RED Fiber"), ("bayantel", "Bayan"),
+                      ("singtel", "Singtel"), ("singapore telecommunications", "Singtel"),
                       ("starhub", "StarHub"), ("mobileone", "M1"), ("m1 ", "M1"),
                       ("myrepublic", "MyRepublic"), ("viewqwest", "ViewQwest"),
                       ("simba", "SIMBA"), ("tpg", "SIMBA"), ("whizcomms", "WhizComms"),
@@ -625,7 +749,7 @@ def write_configs(w, suffix=""):
             isp_short = short
             break
     suffix_cn = {"-phone2": "-二号机", "-phone3": "-三号机", "-phone4": "-四号机",
-                 "-phone5": "-五号机"}.get(suffix, "")
+                 "-phone5": "-五号机"}.get(suffix, suffix)
     if suffix_cn:
         fraud = ipd.get("fraud_score")
         tier = "珍藏" if (fraud is not None and fraud <= 3) else "合格"
@@ -693,9 +817,9 @@ rules:
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in ("setup", "enum", "screen", "finalize"):
-        print("usage: python3 scripts/screen.py <setup|enum|screen|finalize>")
+        print("usage: FHL_COUNTRY=US|JP|SG|PH FHL_CREDS=scripts/creds-ph.json python3 scripts/screen.py <setup|enum|screen|finalize>")
         print("  setup    check creds and account state")
-        print("  enum     enumerate candidate providers by city")
+        print("  enum     enumerate candidate providers for FHL_COUNTRY")
         print("  screen   run the four-gate screening")
         print("  finalize bind the winner and write client configs")
         sys.exit(2)

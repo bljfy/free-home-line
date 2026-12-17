@@ -7,11 +7,14 @@
 #   3. Optional: set SINGBOX_BIN if sing-box is not on PATH.
 # Never commit filled creds files. Missing creds -> clean exit message.
 #!/usr/bin/env python3
-"""URnetwork exit health patrol, both accounts.
-Accounts are read from the ACCOUNTS table below (creds.json, creds2.json, ...).
+"""URnetwork exit health patrol.
+Accounts come from scripts/accounts.json when present:
+  [{"label": "ph1", "creds": "creds-ph.json", "state": "health-state-ph1.json",
+    "suffix": "-ph1", "country": "PH"}, ...]
+Without it, the legacy five-account table below is used.
 Per account: HEALTHY silent; DRIFTED clean -> update+report; dead/dirty -> failover to
-other passers (excluding the other account's live provider), rescreen if exhausted.
-Config files are region-named: flclash-us-<city>.yaml / flclash-us-<city>-phone2.yaml.
+other passers (excluding other accounts' live providers), then a country rescreen
+(subprocess: screen.py enum/screen with FHL_COUNTRY/FHL_CREDS) if exhausted.
 """
 import json, os, subprocess, sys, time
 
@@ -19,18 +22,44 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import screen
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ACCOUNTS = [
+DEFAULT_ACCOUNTS = [
     {"label": "主号", "creds": os.path.join(HERE, "creds.json"),
-     "state": os.path.join(HERE, "health-state.json"), "suffix": ""},
+     "state": os.path.join(HERE, "health-state.json"), "suffix": "", "country": "US"},
     {"label": "二号", "creds": os.path.join(HERE, "creds2.json"),
-     "state": os.path.join(HERE, "health-state2.json"), "suffix": "-phone2"},
+     "state": os.path.join(HERE, "health-state2.json"), "suffix": "-phone2", "country": "US"},
     {"label": "三号", "creds": os.path.join(HERE, "creds3.json"),
-     "state": os.path.join(HERE, "health-state3.json"), "suffix": "-phone3"},
+     "state": os.path.join(HERE, "health-state3.json"), "suffix": "-phone3", "country": "US"},
     {"label": "四号", "creds": os.path.join(HERE, "creds4.json"),
-     "state": os.path.join(HERE, "health-state4.json"), "suffix": "-phone4"},
+     "state": os.path.join(HERE, "health-state4.json"), "suffix": "-phone4", "country": "US"},
     {"label": "五号", "creds": os.path.join(HERE, "creds5.json"),
-     "state": os.path.join(HERE, "health-state5.json"), "suffix": "-phone5"},
+     "state": os.path.join(HERE, "health-state5.json"), "suffix": "-phone5", "country": "US"},
 ]
+
+def _abs(path):
+    return path if os.path.isabs(path) else os.path.join(HERE, path)
+
+def load_accounts(path=None):
+    path = path or os.path.join(HERE, "accounts.json")
+    if not os.path.exists(path):
+        return [dict(a) for a in DEFAULT_ACCOUNTS]
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    accounts = []
+    for entry in raw:
+        label = entry.get("label") or "line"
+        country = (entry.get("country") or "US").upper()
+        if country not in screen.COUNTRY_NAMES:
+            raise ValueError(f"account {label}: unsupported country {country!r}")
+        accounts.append({
+            "label": label,
+            "creds": _abs(entry.get("creds") or f"creds-{label}.json"),
+            "state": _abs(entry.get("state") or f"health-state-{label}.json"),
+            "suffix": entry.get("suffix") or f"-{label}",
+            "country": country,
+        })
+    return accounts
+
+ACCOUNTS = load_accounts()
 
 def _need_creds(path):
     if not os.path.exists(path):
@@ -146,6 +175,40 @@ def adopt(acct, pid, note, expect_cc="US"):
     screen.write_configs(winner, suffix=acct["suffix"])
     return winner
 
+def acct_results_path(acct):
+    return screen.results_path(acct.get("country", "US"), acct["creds"])
+
+def load_results(acct):
+    path = acct_results_path(acct)
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+def rescreen_country(acct, expect_cc, excl):
+    """Run the generic country screening in a subprocess (enum+screen),
+    then adopt the best fresh passer. Returns the new winner or None."""
+    env = os.environ.copy()
+    env["FHL_COUNTRY"] = expect_cc
+    env["FHL_CREDS"] = acct["creds"]
+    env["FHL_SUFFIX"] = acct.get("suffix", "")
+    screen_py = os.path.join(HERE, "screen.py")
+    for phase in ("enum", "screen"):
+        screen.log("health_rescreen_phase", acct=acct["label"], country=expect_cc, phase=phase)
+        p = subprocess.run([sys.executable, screen_py, phase], env=env, cwd=HERE)
+        if p.returncode != 0:
+            screen.log("health_rescreen_fail", acct=acct["label"], phase=phase, rc=p.returncode)
+            return None
+    fresh = [r for r in load_results(acct) if r.get("round2_pass")
+             and r["provider_client_id"] not in excl
+             and (r.get("country") or (r.get("ip_api") or {}).get("countryCode")) == expect_cc]
+    fresh.sort(key=lambda r: (r.get("ippure") or {}).get("fraud_score", 99))
+    for b in fresh:
+        nw = adopt(acct, b["provider_client_id"], "health_rescreen", expect_cc)
+        if nw:
+            return nw
+    return None
+
 def other_live_pids(acct):
     pids = set()
     for a in ACCOUNTS:
@@ -183,7 +246,7 @@ def check(acct):
         print(f"{label} BLOCKED streak={state['blocked_streak']} host={host}")
         return
     state["blocked_streak"] = 0
-    expect_cc = (w.get("ip_api") or {}).get("countryCode") or w.get("country") or "US"
+    expect_cc = acct.get("country") or (w.get("ip_api") or {}).get("countryCode") or w.get("country") or "US"
     if ip and ip == w["exit_ip"]:
         save_state(acct["state"], state)
         screen.log("health_ok", acct=label, ip=ip)
@@ -204,10 +267,10 @@ def check(acct):
             print(f"{label} DRIFTED new_ip={ip} city={info.get('city')} isp={info.get('isp')} ippure={(ipd or {}).get('fraud_score')}")
             return
     screen.log("health_failover_start", acct=label, last_ip=ip)
-    results = json.load(open(screen.RESULTS))
+    results = load_results(acct)
     excl = other_live_pids(acct) | {w["provider_client_id"]}
     backups = [r for r in results if r.get("round2_pass") and r["provider_client_id"] not in excl
-               and (r.get("ip_api") or {}).get("countryCode", "US") == expect_cc]
+               and (r.get("country") or (r.get("ip_api") or {}).get("countryCode")) == expect_cc]
     backups.sort(key=lambda r: (r.get("ippure") or {}).get("fraud_score", 99))
     for b in backups:
         nw = adopt(acct, b["provider_client_id"], "health_failover", expect_cc)
@@ -215,28 +278,14 @@ def check(acct):
             save_state(acct["state"], state)
             print(f"{label} FAILOVER new_ip={nw['exit_ip']} city={(nw['ip_api'] or {}).get('city')} isp={(nw['ip_api'] or {}).get('isp')} ippure={nw['ippure']['fraud_score']}")
             return
-    if expect_cc != "US":
-        # Non-US lines (SG/JP/TR...): the US rescreen pool cannot produce
-        # exits for them; recovery is a country rescreen, not a US redraw.
-        # Report and stop (standards not lowered).
+    screen.log("health_rescreen", acct=label, country=expect_cc)
+    nw = rescreen_country(acct, expect_cc, excl)
+    if nw:
         save_state(acct["state"], state)
-        print(f"{label} ALL_DOWN {expect_cc} exit lost; US rescreen not applicable, awaiting {expect_cc} rescreen")
+        print(f"{label} FAILOVER_RESCREEN new_ip={nw['exit_ip']} city={(nw['ip_api'] or {}).get('city')} isp={(nw['ip_api'] or {}).get('isp')} ippure={nw['ippure']['fraud_score']}")
         return
-    screen.log("health_rescreen", acct=label)
-    screen.enum()
-    screen.screen(max_candidates=60, want_passers=2)
-    results = json.load(open(screen.RESULTS))
-    fresh = [r for r in results if r.get("round2_pass") and r["provider_client_id"] not in excl
-             and (r.get("ip_api") or {}).get("countryCode", "US") == expect_cc]
-    fresh.sort(key=lambda r: (r.get("ippure") or {}).get("fraud_score", 99))
-    for b in fresh:
-        nw = adopt(acct, b["provider_client_id"], "health_rescreen", expect_cc)
-        if nw:
-            save_state(acct["state"], state)
-            print(f"{label} FAILOVER_RESCREEN new_ip={nw['exit_ip']} city={(nw['ip_api'] or {}).get('city')} isp={(nw['ip_api'] or {}).get('isp')} ippure={nw['ippure']['fraud_score']}")
-            return
     save_state(acct["state"], state)
-    print(f"{label} ALL_DOWN no clean exit found; standards not lowered")
+    print(f"{label} ALL_DOWN no clean {expect_cc} exit found; standards not lowered")
 
 if __name__ == "__main__":
     for acct in ACCOUNTS:

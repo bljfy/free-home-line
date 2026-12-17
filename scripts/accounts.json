@@ -1,0 +1,30 @@
+[
+  {
+    "label": "ph1",
+    "creds": "creds-ph.json",
+    "state": "health-state-ph1.json",
+    "suffix": "-ph1",
+    "country": "PH"
+  },
+  {
+    "label": "jp1",
+    "creds": "creds-jp.json",
+    "state": "health-state-jp1.json",
+    "suffix": "-jp1",
+    "country": "JP"
+  },
+  {
+    "label": "us1",
+    "creds": "creds-us.json",
+    "state": "health-state-us1.json",
+    "suffix": "-us1",
+    "country": "US"
+  },
+  {
+    "label": "sg1",
+    "creds": "creds-sg.json",
+    "state": "health-state-sg1.json",
+    "suffix": "-sg1",
+    "country": "SG"
+  }
+]
