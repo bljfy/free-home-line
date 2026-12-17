@@ -5,6 +5,7 @@ The deployment file contains credentials (UUIDs and upstream proxy hosts).
 Keep it outside git, chmod 600, and never paste it into chat.
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -188,6 +189,60 @@ def singbox_config(cfg):
     }
 
 
+def v2ray_config(cfg):
+    """v2ray-core client config for the first account-safe line.
+
+    Mirrors the hand-delivered v2ray.json: socks 1080 / http 1081 inbounds,
+    CN + private traffic direct, everything else via the relay line.
+    Needs geoip.dat/geosite.dat next to the core binary (bundled in the
+    official v2ray-core release and in v2rayNG/Xray clients).
+    """
+    relay_host = cfg["relay_host"]
+    relay_port = int(cfg.get("relay_port", 443))
+    relay_tls = bool(cfg.get("relay_tls", True))
+    line = next((l for l in cfg["lines"] if l["tier"] in ACCOUNT_TIERS),
+                cfg["lines"][0])
+    stream = {
+        "network": "ws",
+        "wsSettings": {"path": line["path"], "headers": {"Host": relay_host}},
+    }
+    if relay_tls:
+        stream["security"] = "tls"
+        stream["tlsSettings"] = {"serverName": relay_host}
+    else:
+        stream["security"] = "none"
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+            {"tag": "socks", "port": 1080, "listen": "127.0.0.1",
+             "protocol": "socks", "settings": {"udp": True}},
+            {"tag": "http", "port": 1081, "listen": "127.0.0.1",
+             "protocol": "http"},
+        ],
+        "outbounds": [
+            {"tag": "proxy", "protocol": "vless",
+             "settings": {"vnext": [{
+                 "address": relay_host, "port": relay_port,
+                 "users": [{"id": line["uuid"], "encryption": "none"}],
+             }]},
+             "streamSettings": stream},
+            {"tag": "direct", "protocol": "freedom"},
+            {"tag": "block", "protocol": "blackhole"},
+        ],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [
+                {"type": "field", "ip": ["geoip:private"],
+                 "outboundTag": "direct"},
+                {"type": "field", "domain": ["geosite:cn"],
+                 "outboundTag": "direct"},
+                {"type": "field", "ip": ["geoip:cn"],
+                 "outboundTag": "direct"},
+            ],
+        },
+    }
+
+
 def write_private(path, content):
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -206,6 +261,11 @@ def generate(cfg, out_dir):
                   json.dumps(singbox_config(cfg), indent=2, ensure_ascii=False) + "\n")
     write_private(os.path.join(out_dir, "vless-links.txt"),
                   "\n".join(vless_link(cfg, line) for line in cfg["lines"]) + "\n")
+    write_private(os.path.join(out_dir, "v2ray.json"),
+                  json.dumps(v2ray_config(cfg), indent=2, ensure_ascii=False) + "\n")
+    links_blob = "\n".join(vless_link(cfg, line) for line in cfg["lines"]) + "\n"
+    write_private(os.path.join(out_dir, "v2ray-sub.txt"),
+                  base64.b64encode(links_blob.encode("utf-8")).decode("ascii") + "\n")
     summary = {
         "relay_host": cfg["relay_host"],
         "lines": [{"id": line["id"], "name": line["name"], "tier": line["tier"],

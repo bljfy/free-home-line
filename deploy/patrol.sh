@@ -31,6 +31,7 @@ rebind_if_needed() {
     -p 127.0.0.1:3000:3000 -e CONFIG_JSON="$cfg" -e SELFPROBE_MS=60000 \
     ghcr.io/bljfy/notes-sync:latest >> "$LOG" 2>&1
   for f in /srv/sub/*.yaml; do sudo cp deploy/private/out-ph/subscription.yaml "$f"; done
+  for f in /srv/sub/*-v2ray.txt; do [ -e "$f" ] && sudo cp deploy/private/out-ph/v2ray-sub.txt "$f"; done
   sleep 5
   curl -s -o /dev/null -w "root:%{http_code}\n" https://notes-sync-bljfy.eastasia.cloudapp.azure.com/ >> "$LOG"
   echo "[$(ts)] rebind done" >> "$LOG"
