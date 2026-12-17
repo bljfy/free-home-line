@@ -23,7 +23,7 @@ def main():
     ip_api = w.get("ip_api") or {}
     ippure = w.get("ippure") or {}
     city = ip_api.get("city") or w.get("hostname") or "PH"
-    fraud = ippure.get("fraudScore")
+    fraud = ippure.get("fraudScore", ippure.get("fraud_score"))
     tier = "treasure" if isinstance(fraud, (int, float)) and fraud <= 10 else "expanded"
 
     dep = json.load(open(DEPLOYMENT, encoding="utf-8"))
