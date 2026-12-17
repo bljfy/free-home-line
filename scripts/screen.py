@@ -87,19 +87,33 @@ def save_creds(c):
     os.chmod(CREDS, 0o600)
 
 def api(path, body=None, token=None, method="POST"):
-    req = urllib.request.Request(BASE + path, method=method)
-    req.add_header("Content-Type", "application/json")
-    if token:
-        req.add_header("Authorization", "Bearer " + token)
+    import http.client
     data = json.dumps(body).encode() if body is not None else None
-    try:
-        with urllib.request.urlopen(req, data=data, timeout=30) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
+    last_exc = None
+    for attempt in range(4):
+        req = urllib.request.Request(BASE + path, method=method)
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Connection", "close")
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
         try:
-            return {"_http": e.code, **json.loads(e.read().decode())}
-        except Exception:
-            return {"_http": e.code, "_raw": "unparseable"}
+            with urllib.request.urlopen(req, data=data, timeout=30) as r:
+                raw = r.read()
+            return json.loads(raw.decode())
+        except http.client.IncompleteRead as e:
+            try:
+                return json.loads(e.partial.decode())
+            except Exception:
+                last_exc = e
+        except urllib.error.HTTPError as e:
+            try:
+                return {"_http": e.code, **json.loads(e.read().decode())}
+            except Exception:
+                return {"_http": e.code, "_raw": "unparseable"}
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+            last_exc = e
+        time.sleep(2 * (attempt + 1))
+    raise last_exc
 
 def token():
     c = load_creds()
@@ -225,13 +239,25 @@ def enum():
 _last_create = 0.0
 def create_proxy(provider_client_id):
     global _last_create
-    wait = 13 - (time.time() - _last_create)
-    if wait > 0:
-        time.sleep(wait)
-    _last_create = time.time()
     body = {"proxy_config": {"initial_device_state": {"location": {
         "connect_location_id": {"client_id": provider_client_id}}}}}
-    return api("/network/auth-client", body, token=token())
+    for attempt in range(2):
+        # free plan allows 1 active proxy: clear any leaked/stale proxy first
+        try:
+            cleanup_proxies()
+        except Exception:
+            pass
+        wait = 13 - (time.time() - _last_create)
+        if wait > 0:
+            time.sleep(wait)
+        _last_create = time.time()
+        r = api("/network/auth-client", body, token=token())
+        err = (r.get("error") or {}).get("message", "")
+        if r.get("client_id") or "limit" not in err.lower():
+            return r
+        log("create_limit_retry", attempt=attempt, error=err[:80])
+        time.sleep(5)
+    return r
 
 def remove_proxy(client_id):
     return api("/network/remove-client", {"client_id": client_id}, token=token())
